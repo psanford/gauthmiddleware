@@ -22,7 +22,7 @@ func mintToken(key paseto.V4SymmetricKey, email string, issuedAt, exp time.Time)
 // verifyToken decrypts and validates a v4.local PASETO token, returning the
 // email claim. It enforces iat/nbf/exp.
 func verifyToken(key paseto.V4SymmetricKey, raw string) (string, error) {
-	parser := paseto.NewParser() // validates iat/nbf/exp by default
+	parser := paseto.NewParserForValidNow() // ValidAt(now): rejects future iat/nbf and past exp
 	t, err := parser.ParseV4Local(key, raw, nil)
 	if err != nil {
 		return "", err

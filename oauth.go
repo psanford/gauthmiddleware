@@ -12,21 +12,32 @@ import (
 	"strings"
 	"time"
 
+	"aidanwoods.dev/go-paseto"
 	"golang.org/x/oauth2"
 )
 
 const (
 	defaultUserinfoURL = "https://openidconnect.googleapis.com/v1/userinfo"
 	stateCookieAge     = 10 * time.Minute
+
+	// callbackTimeout bounds the entire OAuth callback: the code exchange and
+	// userinfo round-trips to Google and the AllowedUsers.IsAllowed check.
+	callbackTimeout = 10 * time.Second
 )
 
-// stateData is stored in a short-lived cookie while the user is bounced
-// through Google. It carries the CSRF state token, the PKCE verifier, and the
-// URL to return to.
+// stateAssertion is the implicit assertion used when encrypting the transient
+// OAuth state cookie. It is distinct from the (currently nil) session-token
+// assertion, so a state cookie can never be replayed as a session and vice
+// versa.
+var stateAssertion = []byte("gauthmiddleware:state")
+
+// stateData is carried, encrypted, in a short-lived cookie while the user is
+// bounced through Google. It holds the CSRF state token, the PKCE verifier,
+// and the URL to return to.
 type stateData struct {
-	State    string `json:"s"`
-	Verifier string `json:"v"`
-	ReturnTo string `json:"r"`
+	State    string
+	Verifier string
+	ReturnTo string
 }
 
 // startLogin sets a state cookie and redirects the browser to Google's
@@ -39,12 +50,11 @@ func (m *Middleware) startLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	verifier := oauth2.GenerateVerifier()
-
 	sd := stateData{State: state, Verifier: verifier, ReturnTo: r.URL.RequestURI()}
-	b, _ := json.Marshal(sd)
+
 	http.SetCookie(w, &http.Cookie{
 		Name:     m.stateCookieName,
-		Value:    base64.RawURLEncoding.EncodeToString(b),
+		Value:    mintStateCookie(m.pasetoKey, sd, time.Now()),
 		Path:     "/",
 		MaxAge:   int(stateCookieAge.Seconds()),
 		HttpOnly: true,
@@ -59,27 +69,32 @@ func (m *Middleware) startLogin(w http.ResponseWriter, r *http.Request) {
 // fetches the user's identity, checks the allowlist, mints a session, and
 // redirects back to where the user was headed.
 func (m *Middleware) handleCallback(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), callbackTimeout)
+	defer cancel()
 
-	// Read and immediately clear the state cookie.
 	sd, err := m.readStateCookie(r)
-	clearCookie(w, m.stateCookieName, m.secureCookies)
 	if err != nil {
 		m.log.Warn("gauth: callback with missing/invalid state cookie", "err", err)
 		http.Error(w, "missing or invalid login state; please try again", http.StatusBadRequest)
 		return
 	}
 
-	if errMsg := r.URL.Query().Get("error"); errMsg != "" {
-		m.log.Warn("gauth: provider returned error", "error", errMsg)
-		http.Error(w, "login failed: "+errMsg, http.StatusBadRequest)
+	gotState := r.URL.Query().Get("state")
+	if gotState == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(sd.State)) != 1 {
+		// Do not consume the cookie: this request did not originate from a
+		// real provider callback, and the user may still have one in flight.
+		m.log.Warn("gauth: state mismatch")
+		http.Error(w, "state mismatch; please try again", http.StatusBadRequest)
 		return
 	}
 
-	gotState := r.URL.Query().Get("state")
-	if gotState == "" || subtle.ConstantTimeCompare([]byte(gotState), []byte(sd.State)) != 1 {
-		m.log.Warn("gauth: state mismatch")
-		http.Error(w, "state mismatch; please try again", http.StatusBadRequest)
+	// State validated — consume the one-time state cookie.
+	clearCookie(w, m.stateCookieName, m.secureCookies)
+
+	if errCode := r.URL.Query().Get("error"); errCode != "" {
+		// errCode is attacker-influenced; log it but never reflect it.
+		m.log.Warn("gauth: provider returned error", "error", errCode)
+		http.Error(w, "login was not completed; please try again", http.StatusBadRequest)
 		return
 	}
 
@@ -168,17 +183,38 @@ func (m *Middleware) fetchUserInfo(ctx context.Context, tok *oauth2.Token) (emai
 	return ui.Email, ui.EmailVerified, nil
 }
 
+// mintStateCookie encrypts the OAuth state bundle into a short-lived PASETO
+// v4.local token. Encrypting (rather than just base64-encoding) prevents
+// anything able to write a cookie for this host from forging a state bundle.
+func mintStateCookie(key paseto.V4SymmetricKey, sd stateData, now time.Time) string {
+	t := paseto.NewToken()
+	t.SetIssuedAt(now)
+	t.SetNotBefore(now)
+	t.SetExpiration(now.Add(stateCookieAge))
+	t.SetString("s", sd.State)
+	t.SetString("v", sd.Verifier)
+	t.SetString("r", sd.ReturnTo)
+	return t.V4Encrypt(key, stateAssertion)
+}
+
 func (m *Middleware) readStateCookie(r *http.Request) (stateData, error) {
 	var sd stateData
 	c, err := r.Cookie(m.stateCookieName)
 	if err != nil {
 		return sd, err
 	}
-	b, err := base64.RawURLEncoding.DecodeString(c.Value)
+	parser := paseto.NewParserForValidNow()
+	t, err := parser.ParseV4Local(m.pasetoKey, c.Value, stateAssertion)
 	if err != nil {
 		return sd, err
 	}
-	if err := json.Unmarshal(b, &sd); err != nil {
+	if sd.State, err = t.GetString("s"); err != nil {
+		return sd, err
+	}
+	if sd.Verifier, err = t.GetString("v"); err != nil {
+		return sd, err
+	}
+	if sd.ReturnTo, err = t.GetString("r"); err != nil {
 		return sd, err
 	}
 	if sd.State == "" || sd.Verifier == "" {

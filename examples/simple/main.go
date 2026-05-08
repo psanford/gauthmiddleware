@@ -60,7 +60,7 @@ func main() {
 	})
 	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
 		auth.Logout(w)
-		fmt.Fprintln(w, "Signed out.")
+		http.Redirect(w, r, "/", http.StatusFound)
 	})
 
 	log.Println("listening on http://localhost:8080")

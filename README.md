@@ -114,9 +114,20 @@ revocation. Choose a `SessionLifetime` you're comfortable with, or rotate
 - Session tokens are PASETO `v4.local` (XChaCha20-Poly1305), encrypted and
   authenticated with `PasetoKey`. Claims are `email`, `iat`, `nbf`, `exp`.
 - The OAuth flow uses a `state` parameter (CSRF protection) and PKCE
-  (`S256`), both stored in a short-lived `HttpOnly` cookie.
+  (`S256`). Both are stored in a short-lived `HttpOnly` cookie that is itself
+  PASETO-encrypted with `PasetoKey`, so it cannot be forged by anything that
+  can write cookies for the host.
 - Cookies are `HttpOnly`, `SameSite=Lax`, and `Secure` when the redirect URL
   is HTTPS.
 - Post-login redirect targets are restricted to same-site relative paths to
   prevent open redirects.
 - Unverified Google emails are rejected.
+
+## Limitations
+
+- The middleware assumes browser navigation: an unauthenticated request gets
+  a `302` to Google's HTML login page, regardless of method or `Accept`
+  header. API/XHR clients should be served from a route that isn't wrapped,
+  or should treat a redirect to `accounts.google.com` as "unauthenticated."
+- Tokens are stateless. There is no per-session revocation — see the Logout
+  section above.

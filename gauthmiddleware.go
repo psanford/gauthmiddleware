@@ -115,20 +115,26 @@ func New(cfg Config) (*Middleware, error) {
 // next. It also serves the OAuth callback path internally.
 func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == m.callbackPath {
-			m.handleCallback(w, r)
-			return
-		}
-
+		// Already authenticated?
 		if c, err := r.Cookie(m.cookieName); err == nil {
 			email, err := verifyToken(m.pasetoKey, c.Value)
 			if err == nil {
+				if r.URL.Path == m.callbackPath {
+					// Bookmark / back-button to the callback; nothing to do.
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
 				next.ServeHTTP(w, r.WithContext(withEmail(r.Context(), email)))
 				return
 			}
 			// Invalid or expired: clear it and fall through to login.
 			m.log.Debug("gauth: rejecting session cookie", "err", err)
 			clearCookie(w, m.cookieName, m.secureCookies)
+		}
+
+		if r.URL.Path == m.callbackPath {
+			m.handleCallback(w, r)
+			return
 		}
 
 		m.startLogin(w, r)

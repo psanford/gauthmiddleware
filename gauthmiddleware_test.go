@@ -32,7 +32,7 @@ func testKey(t *testing.T) []byte {
 }
 
 func TestStaticAllowedUsers(t *testing.T) {
-	au := StaticAllowedUsers([]string{"Alice@Example.com", "bob@example.com"})
+	au := StaticAllowedUsers([]string{"Alice@Example.com", " bob@example.com", "\tcarol@example.com\n"})
 	for _, tc := range []struct {
 		email string
 		want  bool
@@ -40,7 +40,8 @@ func TestStaticAllowedUsers(t *testing.T) {
 		{"alice@example.com", true},
 		{"ALICE@EXAMPLE.COM", true},
 		{"bob@example.com", true},
-		{"carol@example.com", false},
+		{"carol@example.com", true},
+		{"dave@example.com", false},
 		{"", false},
 	} {
 		got, err := au.IsAllowed(context.Background(), tc.email)
@@ -86,6 +87,18 @@ func TestTokenExpired(t *testing.T) {
 	raw := mintToken(key, "alice@example.com", now.Add(-2*time.Hour), now.Add(-time.Hour))
 	if _, err := verifyToken(key, raw); err == nil {
 		t.Fatal("expected expired token to be rejected")
+	}
+}
+
+func TestTokenNotYetValid(t *testing.T) {
+	key, err := paseto.V4SymmetricKeyFromBytes(testKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	raw := mintToken(key, "alice@example.com", now.Add(time.Hour), now.Add(2*time.Hour))
+	if _, err := verifyToken(key, raw); err == nil {
+		t.Fatal("expected token with future iat/nbf to be rejected")
 	}
 }
 
@@ -356,6 +369,97 @@ func TestStateMismatch(t *testing.T) {
 	}
 }
 
+func TestStateMismatchPreservesCookie(t *testing.T) {
+	// An attacker who lures a mid-flight victim to /auth/callback?state=wrong
+	// must not be able to consume the victim's state cookie.
+	fg := newFakeGoogle(t)
+	keyBytes := testKey(t)
+	srv, m := newTestApp(t, fg, Config{
+		GoogleClientID:     "id",
+		GoogleClientSecret: "secret",
+		RedirectURL:        "http://app.example.com/auth/callback",
+		PasetoKey:          keyBytes,
+		SessionLifetime:    StaticSessionLifetime(time.Hour),
+		AllowedUsers:       StaticAllowedUsers([]string{"alice@example.com"}),
+	})
+
+	key, _ := paseto.V4SymmetricKeyFromBytes(keyBytes)
+	good := mintStateCookie(key, stateData{State: "real", Verifier: "v", ReturnTo: "/"}, time.Now())
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest("GET", srv.URL+"/auth/callback?state=forged", nil)
+	req.AddCookie(&http.Cookie{Name: m.stateCookieName, Value: good})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	if hasCookie(resp.Cookies(), m.stateCookieName) || cookieCleared(resp.Cookies(), m.stateCookieName) {
+		t.Error("state cookie was consumed by a request with a forged state param")
+	}
+}
+
+func TestErrorParamNotReflected(t *testing.T) {
+	fg := newFakeGoogle(t)
+	keyBytes := testKey(t)
+	srv, m := newTestApp(t, fg, Config{
+		GoogleClientID:     "id",
+		GoogleClientSecret: "secret",
+		RedirectURL:        "http://app.example.com/auth/callback",
+		PasetoKey:          keyBytes,
+		SessionLifetime:    StaticSessionLifetime(time.Hour),
+		AllowedUsers:       StaticAllowedUsers([]string{"alice@example.com"}),
+	})
+
+	key, _ := paseto.V4SymmetricKeyFromBytes(keyBytes)
+	good := mintStateCookie(key, stateData{State: "real", Verifier: "v", ReturnTo: "/"}, time.Now())
+
+	const phish = "Account+locked,+call+1-800-555-1212"
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest("GET", srv.URL+"/auth/callback?state=real&error="+phish, nil)
+	req.AddCookie(&http.Cookie{Name: m.stateCookieName, Value: good})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body := readBody(t, resp)
+	if strings.Contains(body, "Account") || strings.Contains(body, "1-800") {
+		t.Errorf("attacker-controlled error param reflected in response body: %q", body)
+	}
+}
+
+func TestAuthenticatedAtCallbackRedirects(t *testing.T) {
+	fg := newFakeGoogle(t)
+	keyBytes := testKey(t)
+	srv, _ := newTestApp(t, fg, Config{
+		GoogleClientID:     "id",
+		GoogleClientSecret: "secret",
+		RedirectURL:        "http://app.example.com/auth/callback",
+		PasetoKey:          keyBytes,
+		SessionLifetime:    StaticSessionLifetime(time.Hour),
+		AllowedUsers:       StaticAllowedUsers([]string{"alice@example.com"}),
+	})
+
+	key, _ := paseto.V4SymmetricKeyFromBytes(keyBytes)
+	session := mintToken(key, "alice@example.com", time.Now(), time.Now().Add(time.Hour))
+
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, _ := http.NewRequest("GET", srv.URL+"/auth/callback", nil)
+	req.AddCookie(&http.Cookie{Name: "auth", Value: session})
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/" {
+		t.Errorf("status=%d location=%q, want 302 to /", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
 func TestNoCookieRedirectsToGoogle(t *testing.T) {
 	fg := newFakeGoogle(t)
 	srv, m := newTestApp(t, fg, Config{
@@ -476,18 +580,54 @@ func TestLoggingEvents(t *testing.T) {
 }
 
 func TestStateCookieRoundTrip(t *testing.T) {
+	key, _ := paseto.V4SymmetricKeyFromBytes(testKey(t))
+	m := &Middleware{stateCookieName: "auth_state", pasetoKey: key}
 	sd := stateData{State: "abc", Verifier: "ver", ReturnTo: "/x?y=1"}
-	b, _ := json.Marshal(sd)
-	enc := base64.RawURLEncoding.EncodeToString(b)
-	m := &Middleware{stateCookieName: "auth_state"}
+
 	r := httptest.NewRequest("GET", "/", nil)
-	r.AddCookie(&http.Cookie{Name: "auth_state", Value: enc})
+	r.AddCookie(&http.Cookie{Name: "auth_state", Value: mintStateCookie(key, sd, time.Now())})
 	got, err := m.readStateCookie(r)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got != sd {
 		t.Errorf("got %+v, want %+v", got, sd)
+	}
+}
+
+func TestStateCookieForged(t *testing.T) {
+	key, _ := paseto.V4SymmetricKeyFromBytes(testKey(t))
+	m := &Middleware{stateCookieName: "auth_state", pasetoKey: key}
+
+	for name, value := range map[string]string{
+		// Plain base64(JSON) (the old, pre-encryption format) must be rejected.
+		"plaintext json": base64.RawURLEncoding.EncodeToString(
+			[]byte(`{"State":"abc","Verifier":"v","ReturnTo":"/"}`)),
+		"garbage": "not-a-paseto-token",
+		// Encrypted with the wrong key.
+		"wrong key": func() string {
+			otherKey, _ := paseto.V4SymmetricKeyFromBytes(testKey(t))
+			return mintStateCookie(otherKey, stateData{State: "a", Verifier: "v", ReturnTo: "/"}, time.Now())
+		}(),
+		// Expired state cookie.
+		"expired": mintStateCookie(key, stateData{State: "a", Verifier: "v", ReturnTo: "/"}, time.Now().Add(-time.Hour)),
+		// A *session* token (different implicit assertion) must not be accepted
+		// as a state cookie even though the same key can decrypt it.
+		"session token as state cookie": mintToken(key, "a@b.com", time.Now(), time.Now().Add(time.Hour)),
+	} {
+		r := httptest.NewRequest("GET", "/", nil)
+		r.AddCookie(&http.Cookie{Name: "auth_state", Value: value})
+		if _, err := m.readStateCookie(r); err == nil {
+			t.Errorf("%s: expected forged state cookie to be rejected", name)
+		}
+	}
+}
+
+func TestStateCookieAndSessionTokenNotInterchangeable(t *testing.T) {
+	key, _ := paseto.V4SymmetricKeyFromBytes(testKey(t))
+	state := mintStateCookie(key, stateData{State: "a", Verifier: "v", ReturnTo: "/"}, time.Now())
+	if _, err := verifyToken(key, state); err == nil {
+		t.Error("expected state cookie to be rejected as a session token")
 	}
 }
 
@@ -503,6 +643,15 @@ func readBody(t *testing.T, resp *http.Response) string {
 func hasCookie(cs []*http.Cookie, name string) bool {
 	for _, c := range cs {
 		if c.Name == name && c.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func cookieCleared(cs []*http.Cookie, name string) bool {
+	for _, c := range cs {
+		if c.Name == name && c.MaxAge < 0 {
 			return true
 		}
 	}

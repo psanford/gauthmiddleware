@@ -8,16 +8,21 @@ import (
 
 // AllowedUsers decides whether an authenticated email address is permitted
 // to access the application.
+//
+// IsAllowed is called once per login, during the OAuth callback. The supplied
+// context carries the callback's overall deadline (a few seconds), so
+// implementations backed by a database or remote service should respect it.
 type AllowedUsers interface {
 	IsAllowed(ctx context.Context, email string) (bool, error)
 }
 
 // StaticAllowedUsers returns an AllowedUsers backed by a fixed set of email
-// addresses. Comparison is case-insensitive.
+// addresses. Comparison is case-insensitive and surrounding whitespace is
+// ignored.
 func StaticAllowedUsers(emails []string) AllowedUsers {
 	m := make(staticAllowedUsers, len(emails))
 	for _, e := range emails {
-		m[strings.ToLower(e)] = struct{}{}
+		m[strings.ToLower(strings.TrimSpace(e))] = struct{}{}
 	}
 	return m
 }
